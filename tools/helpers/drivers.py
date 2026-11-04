@@ -175,19 +175,28 @@ def loadBinderNodes(args):
     try:
         from tools.helpers import runtime
         backend = runtime.get(args)
-        resolver = getattr(backend, "binder_device_paths", None)
-        if resolver is not None:
-            paths = resolver(args)
-            if paths:
-                cfg = tools.config.load(args)
-                (args.BINDER_DRIVER, args.VNDBINDER_DRIVER,
-                 args.HWBINDER_DRIVER) = paths
-                args.BINDER_PROTOCOL = cfg["waydroid"].get("binder_protocol")
-                args.SERVICE_MANAGER_PROTOCOL = cfg["waydroid"].get(
-                    "service_manager_protocol")
-                return
     except Exception as e:
-        logging.debug("binder device resolver unavailable: %s", e)
+        logging.debug("binder backend unavailable: %s", e)
+        backend = None
+    resolver = getattr(backend, "binder_device_paths", None)
+    if resolver is not None:
+        # The backend owns Android's binder nodes; the rootful config keys
+        # below would point at host /dev/binder, which does not exist (and
+        # cannot be opened) behind a rootless container.  So when the backend
+        # cannot serve fds right now -- typically because the container is
+        # not running (yet) -- fail with a clear error instead.
+        paths = resolver(args)
+        if not paths:
+            raise OSError(
+                "binder nodes unavailable: the container is not running, "
+                "so the host services cannot get binder fds")
+        cfg = tools.config.load(args)
+        (args.BINDER_DRIVER, args.VNDBINDER_DRIVER,
+         args.HWBINDER_DRIVER) = paths
+        args.BINDER_PROTOCOL = cfg["waydroid"].get("binder_protocol")
+        args.SERVICE_MANAGER_PROTOCOL = cfg["waydroid"].get(
+            "service_manager_protocol")
+        return
 
     cfg = tools.config.load(args)
     args.BINDER_DRIVER = cfg["waydroid"]["binder"]

@@ -59,7 +59,7 @@ INT_MAX = 2147483647
 CAPS = [
     "sys_admin", "sys_ptrace", "sys_nice", "sys_resource", "syslog",
     "net_admin", "net_raw", "dac_read_search", "ipc_lock", "block_suspend",
-    "wake_alarm", "audit_control",
+    "wake_alarm", "audit_control", "mknod",
 ]
 
 
