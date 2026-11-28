@@ -74,13 +74,14 @@ def _upgrade_image(args):
                 return
             logging.info("Tagged %s as %s", remote, image)
 
+    unit = helpers.instance.systemd_unit(args)
     if helpers.service.restart_user_service(args):
-        logging.info("Restarted waydroid.service")
+        logging.info("Restarted %s", unit)
         return
 
-    logging.warning("Could not restart waydroid.service; stopping the running "
+    logging.warning("Could not restart %s; stopping the running "
                     "container. Start a new session with `waydroid session "
-                    "start` after the image is ready.")
+                    "start` after the image is ready.", unit)
     from tools.actions import container_manager
     container_manager.stop(args)
 

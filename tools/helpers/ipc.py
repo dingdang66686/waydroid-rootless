@@ -21,7 +21,9 @@ def _bus(args):
 
 
 def DBusContainerService(args=None, object_path="/ContainerManager", intf="id.waydro.ContainerManager"):
-    return dbus.Interface(_bus(args).get_object("id.waydro.Container", object_path), intf)
+    from tools.helpers import instance
+    return dbus.Interface(_bus(args).get_object(instance.container_bus_name(args), object_path), intf)
 
 def DBusSessionService(args=None, object_path="/SessionManager", intf="id.waydro.SessionManager"):
-    return dbus.Interface(_bus(args).get_object("id.waydro.Session", object_path), intf)
+    from tools.helpers import instance
+    return dbus.Interface(_bus(args).get_object(instance.session_bus_name(args), object_path), intf)

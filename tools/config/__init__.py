@@ -27,13 +27,18 @@ config_keys = ["arch",
                "container_backend",
                "podman_image",
                "podman_image_remote",
+               "podman_name",
                "podman_data_volume",
                "podman_adb_port",
                "podman_binderfs",
                "podman_uid_map",
                "podman_pasta_options",
                "podman_overlay_path",
-               "podman_overlay_image"]
+               "podman_overlay_image",
+               "podman_binds_file",
+               "podman_wayland_socket",
+               "desktop_entries",
+               "host_services"]
 
 # Config file/commandline default values
 # $WORK gets replaced with the actual value for args.work (which may be
@@ -96,15 +101,30 @@ defaults = {
     #   podman_overlay_image - derived image tag for the local overlay
     #                      (default: localhost/waydroid-overlay:<base tag>).
     #                      It must differ from podman_image.
+    #   podman_name      - container name (default: "waydroid" for the default
+    #                      instance, "waydroid-<name>" for named instances)
+    #   podman_binds_file - optional per-instance bind-mount list file
+    #                      (default: $WORK/binds.conf)
+    #   podman_wayland_socket - "auto" (session WAYLAND_DISPLAY), "none" (skip
+    #                      socket bind), or an explicit socket path
+    #   desktop_entries  - generate .desktop launchers (default: True for
+    #                      default instance, False for named instances)
+    #   host_services    - start clipboard/notifications/user_manager
+    #                      (default: True for default, False for named)
     "podman_image": "",
     "podman_image_remote": "registry.example.invalid/waydroid/waydroid-arm64:13",
-    "podman_data_volume": "waydroid-data",
+    "podman_name": "",
+    "podman_data_volume": "",
     "podman_adb_port": "5555",
     "podman_binderfs": "container",
     "podman_uid_map": "auto",
     "podman_pasta_options": "",
     "podman_overlay_path": "",
     "podman_overlay_image": "",
+    "podman_binds_file": "",
+    "podman_wayland_socket": "auto",
+    "desktop_entries": "",
+    "host_services": "",
 }
 defaults["images_path"] = defaults["work"] + "/images"
 defaults["rootfs"] = defaults["work"] + "/rootfs"

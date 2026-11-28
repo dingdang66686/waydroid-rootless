@@ -3,6 +3,7 @@
 import logging
 import threading
 import tools.config
+import tools.helpers.instance
 import tools.helpers.net
 from pathlib import Path
 from contextlib import suppress
@@ -92,13 +93,21 @@ def start(args, session, unlocked_cb=None):
                     desktop_file.save_to_file(str(app))
             migrated_apps_path.touch()
 
+    inst = tools.helpers.instance.resolve_name(args)
+    if tools.helpers.instance.is_default(inst):
+        desktop_prefix = "waydroid"
+        exec_prefix = "waydroid"
+    else:
+        desktop_prefix = "waydroid-{}".format(inst)
+        exec_prefix = "waydroid -n {}".format(inst)
+
     # Creates, deletes, or updates desktop file
     def updateDesktopFile(appInfo):
         if appInfo is None:
             return
 
         packageName = appInfo["packageName"]
-        desktop_file_path = apps_dir / f"waydroid.{packageName}.desktop"
+        desktop_file_path = apps_dir / f"{desktop_prefix}.{packageName}.desktop"
 
         showApp = False
         for cat in appInfo["categories"]:
@@ -118,7 +127,7 @@ def start(args, session, unlocked_cb=None):
 
         desktop_file.set_string("Desktop Entry", "Type", "Application")
         desktop_file.set_string("Desktop Entry", "Name", appInfo["name"])
-        desktop_file.set_string("Desktop Entry", "Exec", f"waydroid app launch {packageName}")
+        desktop_file.set_string("Desktop Entry", "Exec", f"{exec_prefix} app launch {packageName}")
         desktop_file.set_string("Desktop Entry", "Icon", str(waydroid_data_icons_dir / f"{packageName}.png"))
         glib_key_file_prepend_string_list(desktop_file, "Desktop Entry", "Categories", ["X-WayDroid-App"])
         desktop_file.set_string_list("Desktop Entry", "X-Purism-FormFactor", ["Workstation", "Mobile"])
@@ -127,7 +136,7 @@ def start(args, session, unlocked_cb=None):
             desktop_file.set_boolean("Desktop Entry", "NoDisplay", True)
 
         desktop_file.set_string("Desktop Action app-settings", "Name", "App Settings")
-        desktop_file.set_string("Desktop Action app-settings", "Exec", f"waydroid app intent android.settings.APPLICATION_DETAILS_SETTINGS package:{packageName}")
+        desktop_file.set_string("Desktop Action app-settings", "Exec", f"{exec_prefix} app intent android.settings.APPLICATION_DETAILS_SETTINGS package:{packageName}")
         desktop_file.set_string("Desktop Action app-settings", "Icon", str(waydroid_data_icons_dir / "com.android.settings.png"))
 
         desktop_file.save_to_file(str(desktop_file_path))
@@ -136,27 +145,32 @@ def start(args, session, unlocked_cb=None):
         cfg = tools.config.load(args)
         logging.info("Android with user {} is ready".format(uid))
 
-        user_migration()
+        desktop_enabled = tools.helpers.instance.desktop_entries_enabled(args, cfg)
+        if desktop_enabled and tools.helpers.instance.is_default(inst):
+            user_migration()
 
         if cfg["waydroid"]["auto_adb"] == "True":
             with suppress(RuntimeError):
                 tools.helpers.net.adb_connect(args)
 
-        platformService = IPlatform.get_service(args)
-        if platformService:
-            appsList = platformService.getAppsInfo()
-            for app in appsList:
-                updateDesktopFile(app)
-            for existing in apps_dir.glob("waydroid.*.desktop"):
-                if existing.name not in map(lambda appInfo: f"waydroid.{appInfo['packageName']}.desktop", appsList):
-                    existing.unlink()
+        if desktop_enabled:
+            platformService = IPlatform.get_service(args)
+            if platformService:
+                appsList = platformService.getAppsInfo()
+                for app in appsList:
+                    updateDesktopFile(app)
+                for existing in apps_dir.glob(f"{desktop_prefix}.*.desktop"):
+                    if existing.name not in map(lambda appInfo: f"{desktop_prefix}.{appInfo['packageName']}.desktop", appsList):
+                        existing.unlink()
         if unlocked_cb:
             unlocked_cb()
 
     def packageStateChanged(mode, packageName, uid):
+        if not tools.helpers.instance.desktop_entries_enabled(args, tools.config.load(args)):
+            return
         platformService = IPlatform.get_service(args)
         if platformService:
-            desktop_file_path = apps_dir / f"waydroid.{packageName}.desktop"
+            desktop_file_path = apps_dir / f"{desktop_prefix}.{packageName}.desktop"
             if mode == IUserMonitor.PACKAGE_REMOVED:
                 desktop_file_path.unlink(missing_ok=True)
             else:

@@ -92,7 +92,8 @@ def start(args):
     _container_manager = DbusContainerManager(mainloop, bus, '/ContainerManager', args)
 
     try:
-        _name = dbus.service.BusName("id.waydro.Container", bus, do_not_queue=True)
+        _name = dbus.service.BusName(
+            helpers.instance.container_bus_name(args), bus, do_not_queue=True)
     except dbus.exceptions.NameExistsException:
         logging.error("Container service is already running")
         return

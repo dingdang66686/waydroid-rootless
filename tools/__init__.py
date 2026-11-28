@@ -16,10 +16,11 @@ from .helpers import logging as tools_logging
 
 def prep_args(args):
     args.cache = {}
+    args.instance = helpers.instance.resolve_name(args)
     # WAYDROID_WORK moves the whole state directory (config, images, rootfs,
     # overlays, data, ...) somewhere else.  Needed for rootless backends, which
     # cannot write to the root-owned /var/lib/waydroid default.
-    work = os.environ.get("WAYDROID_WORK")
+    work = helpers.instance.work_dir(args)
     if work:
         config.rebase(work)
     args.work = config.defaults["work"]
@@ -67,7 +68,7 @@ def main():
             args.action = "first-launch"
 
         if not actions.initializer.is_initialized(args) and \
-                args.action not in ("init", "container", "first-launch", "log", "bugreport"):
+                args.action not in ("init", "container", "first-launch", "log", "bugreport", "instance"):
             print('Waydroid is not initialized, run "waydroid init"')
             return 0
 
@@ -157,6 +158,18 @@ def main():
                 pass
         elif args.action == "bugreport":
             actions.bugreport(args)
+        elif args.action == "instance":
+            if args.subaction == "list":
+                actions.instance_manager.list_instances(args)
+            elif args.subaction == "create":
+                actions.instance_manager.create(args)
+            elif args.subaction == "rm":
+                actions.instance_manager.remove(args)
+            elif args.subaction == "env":
+                actions.instance_manager.env(args)
+            else:
+                logging.info(
+                    "Run waydroid {} -h for usage information.".format(args.action))
         else:
             logging.info("Run waydroid -h for usage information.")
 

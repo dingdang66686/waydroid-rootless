@@ -136,12 +136,46 @@ def arguments_bugreport(subparser):
     ret = subparser.add_parser("bugreport", help="create a bugreport archive interactively")
     return ret
 
+def arguments_instance(subparser):
+    ret = subparser.add_parser("instance", help="manage isolated rootless instances")
+    sub = ret.add_subparsers(title="subaction", dest="subaction")
+    sub.add_parser("list", help="list configured instances")
+
+    create = sub.add_parser("create", help="create a new named instance")
+    create.add_argument("name", help="instance name (e.g. dev)")
+    create.add_argument("--image", help="OCI image reference (defaults to default instance's image)")
+    create.add_argument("--volume", help="podman data volume name (defaults to waydroid-<name>-data)")
+    create.add_argument("--clone-from", dest="clone_from",
+                        help="clone /data volume from an existing stopped instance")
+    create.add_argument("--adb-port", dest="adb_port", type=int,
+                        help="host loopback ADB port (0 to disable; auto-assigned if omitted)")
+    create.add_argument("--wayland", default="auto",
+                        help="Wayland socket: auto, none, or explicit socket path")
+    create.add_argument("--no-overlay", action="store_true",
+                        help="disable image overlay layer building for this instance")
+    create.add_argument("--desktop-entries", action="store_true",
+                        help="generate .desktop launchers for this instance")
+    create.add_argument("--host-services", action="store_true",
+                        help="start clipboard/notification/user integration services")
+
+    rm = sub.add_parser("rm", help="remove a named instance")
+    rm.add_argument("name", help="instance name")
+    rm.add_argument("--purge-data", action="store_true",
+                    help="also delete the instance's podman /data volume")
+
+    env = sub.add_parser("env", help="print shell snippet to select an instance")
+    env.add_argument("name", nargs="?", default="default",
+                     help="instance name (default: default)")
+    return ret
+
 def arguments():
     parser = argparse.ArgumentParser(prog="waydroid")
 
     # Other
     parser.add_argument("-V", "--version", action="version",
                         version=tools.config.version)
+    parser.add_argument("-n", "--instance", dest="instance", default=None,
+                        help="target instance name (overrides WAYDROID_INSTANCE)")
 
     # Logging
     parser.add_argument("-l", "--log", dest="log", default=None,
@@ -173,6 +207,7 @@ def arguments():
     arguments_logcat(sub)
     arguments_adb(sub)
     arguments_bugreport(sub)
+    arguments_instance(sub)
 
     if argcomplete:
         argcomplete.autocomplete(parser, always_complete_options="long")

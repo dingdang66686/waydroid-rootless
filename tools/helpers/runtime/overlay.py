@@ -39,6 +39,8 @@ import stat
 import subprocess
 from datetime import datetime, timezone
 
+from tools.helpers import instance as _instance
+
 SCHEMA = 3
 DEFAULT_IMAGE_PREFIX = "localhost/waydroid-overlay"
 
@@ -87,7 +89,8 @@ def _overlay_image(args, cfg, base):
         tag = last.rsplit(":", 1)[1]
     else:
         tag = "latest"
-    return "{}:{}".format(DEFAULT_IMAGE_PREFIX, tag)
+    prefix = _instance.default_overlay_prefix(_instance.resolve_name(args))
+    return "{}:{}".format(prefix, tag)
 
 
 def _validate_tree(path):

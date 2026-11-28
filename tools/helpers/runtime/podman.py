@@ -33,6 +33,7 @@ from contextlib import suppress
 import tools.config
 import tools.helpers.run
 from tools import helpers
+from tools.helpers import instance as _instance
 from tools.helpers.lxc import ANDROID_ENV
 from tools.helpers.runtime import overlay as _overlay
 
@@ -62,8 +63,9 @@ def _cfg(args):
     return tools.config.load(args)
 
 
-def _name(cfg):
-    return cfg["waydroid"].get("podman_name") or "waydroid"
+def _name(cfg, args=None):
+    return (cfg["waydroid"].get("podman_name")
+            or _instance.default_podman_name(_instance.resolve_name(args)))
 
 
 def _image(args, cfg):
@@ -73,8 +75,9 @@ def _image(args, cfg):
             or cfg["waydroid"].get("podman_image") or "")
 
 
-def _data_volume(cfg):
-    return cfg["waydroid"].get("podman_data_volume") or "waydroid-data"
+def _data_volume(cfg, args=None):
+    return (cfg["waydroid"].get("podman_data_volume")
+            or _instance.default_data_volume(_instance.resolve_name(args)))
 
 
 def _volume_mountpoint(name):
@@ -85,7 +88,7 @@ def _volume_mountpoint(name):
 
 
 def _ensure_data_volume(args, cfg):
-    name = _data_volume(cfg)
+    name = _data_volume(cfg, args)
     exists = subprocess.run(["podman", "volume", "exists", name],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
@@ -323,18 +326,80 @@ def _socket_binds(args, cfg, session=None):
     xdg_runtime = param("xdg_runtime_dir",
                         os.environ.get("XDG_RUNTIME_DIR")
                         or "/run/user/{}".format(os.getuid()))
-    display = param("wayland_display", "wayland-0")
-    wayland = os.path.join(xdg_runtime, display)
-    with suppress(OSError):
-        if stat.S_ISSOCK(os.stat(wayland).st_mode):
-            # No chmod: the derived uid map puts container uid 1000 (the uid
-            # the compositor runs as) on the invoking host user, who owns the
-            # socket, so access works by ownership.  Never world-open the
-            # host compositor socket to fake access under other uid maps.
-            binds += ["-v", "{}:/run/xdg/wayland-0".format(wayland)]
+    wl_opt = (cfg["waydroid"].get("podman_wayland_socket") or "auto").strip()
+    if wl_opt.lower() == "none":
+        wayland = ""
+    elif wl_opt.lower() != "auto":
+        wayland = os.path.expanduser(os.path.expandvars(wl_opt))
+    else:
+        display = param("wayland_display", "wayland-0")
+        if display.lower() == "none":
+            wayland = ""
+        elif os.path.isabs(display):
+            wayland = display
+        else:
+            wayland = os.path.join(xdg_runtime, display)
+    if wayland:
+        with suppress(OSError):
+            if stat.S_ISSOCK(os.stat(wayland).st_mode):
+                # No chmod: the derived uid map puts container uid 1000 (the uid
+                # the compositor runs as) on the invoking host user, who owns the
+                # socket, so access works by ownership.  Never world-open the
+                # host compositor socket to fake access under other uid maps.
+                binds += ["-v", "{}:/run/xdg/wayland-0".format(wayland)]
     pulse = os.path.join(xdg_runtime, "pulse", "native")
     if os.path.exists(pulse):
         binds += ["-v", "{}:/run/xdg/pulse/native".format(pulse)]
+    return binds
+
+
+def _binds_file(args, cfg):
+    path = (cfg["waydroid"].get("podman_binds_file") or "").strip()
+    if path:
+        path = os.path.expanduser(os.path.expandvars(path))
+        if not os.path.isabs(path):
+            path = os.path.join(args.work, path)
+        return path
+    return os.path.join(args.work, "binds.conf")
+
+
+def _custom_binds(args, cfg):
+    """Parse per-instance bind mounts from $WORK/binds.conf (or podman_binds_file)."""
+    path = _binds_file(args, cfg)
+    if not os.path.isfile(path):
+        return []
+    binds = []
+    with open(path) as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(":", 2)
+            if len(parts) < 2 or not parts[1].startswith("/"):
+                raise RuntimeError(
+                    "{}:{}: expected <host_path>:<container_path>[:ro|rw], got {!r}".format(
+                        path, lineno, line))
+            src, dst = parts[0], parts[1]
+            opts = parts[2] if len(parts) == 3 else ""
+            optional = False
+            if src.startswith("?"):
+                optional = True
+                src = src[1:]
+            src = os.path.expanduser(os.path.expandvars(src))
+            if not os.path.isabs(src):
+                src = os.path.join(args.work, src)
+            if not os.path.exists(src):
+                if optional:
+                    logging.debug("skipping absent optional bind %s (%s:%s)",
+                                  src, path, lineno)
+                    continue
+                raise RuntimeError(
+                    "{}:{}: bind mount source not found: {}".format(
+                        path, lineno, src))
+            spec = "{}:{}".format(src, dst)
+            if opts:
+                spec += ":" + opts
+            binds += ["-v", spec]
     return binds
 
 
@@ -356,11 +421,11 @@ def _preinit(args):
 # /proc/<pid>/root/dev/binderfs/<dev> is directly openable from the host
 # without root, helper binaries, or podman exec.
 
-def _container_pid(cfg):
+def _container_pid(cfg, args=None):
     """Return the running container's host PID, or None if not running."""
     result = subprocess.run(
         ["podman", "container", "inspect", "-f",
-         "{{.State.Status}} {{.State.Pid}}", _name(cfg)],
+         "{{.State.Status}} {{.State.Pid}}", _name(cfg, args)],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     if result.returncode != 0:
         return None
@@ -385,7 +450,7 @@ def binder_device_paths(args):
     cfg = _cfg(args)
     if cfg["waydroid"].get("podman_binderfs") == "host":
         return None
-    pid = _container_pid(cfg)
+    pid = _container_pid(cfg, args)
     if not pid:
         return None
 
@@ -447,7 +512,7 @@ def _build_run_cmd(args, session):
     tmp = _work_tmp(args)
     os.makedirs(tmp, exist_ok=True)
 
-    name = _name(cfg)
+    name = _name(cfg, args)
     image = _image(args, cfg)
     if not image:
         raise RuntimeError("podman_image is required (OCI image)")
@@ -467,7 +532,11 @@ def _build_run_cmd(args, session):
 
     # Native podman publish: pasta forwards this host-loopback port to the
     # container's adbd.  No custom pasta "-t" rewriting is needed.
-    adb_port = str(cfg["waydroid"].get("podman_adb_port") or "5555")
+    default_adb = ("5555"
+                   if _instance.is_default(_instance.resolve_name(args))
+                   else "0")
+    raw_adb = cfg["waydroid"].get("podman_adb_port")
+    adb_port = str(default_adb if (raw_adb is None or raw_adb == "") else raw_adb)
     if re.match(r"^\d+$", adb_port) and adb_port != "0":
         cmd += ["-p", "127.0.0.1:{}:5555".format(adb_port)]
     if not (os.environ.get("WD_CGROUP_RO")
@@ -494,6 +563,7 @@ def _build_run_cmd(args, session):
         cmd += ["-v", "{}:/dev/kmsg".format(kmsg)]
 
     cmd += _stage_host_files(args, cfg, tmp)
+    cmd += _custom_binds(args, cfg)
 
     run_root = [image]
 
@@ -695,7 +765,7 @@ def _podman_state(args, name):
 
 
 def status(args):
-    state = _podman_state(args, _name(_cfg(args)))
+    state = _podman_state(args, _name(_cfg(args), args))
     if state == "running":
         return "RUNNING"
     if state == "paused":
@@ -708,7 +778,7 @@ def start(args, session):
     # container restart bypasses prepare_session(), so check the overlay here
     # too.  The check is cheap when the stamp matches.
     args.podman_overlay_image = _overlay.ensure(args, cfg)
-    name = _name(cfg)
+    name = _name(cfg, args)
     cmd = _build_run_cmd(args, session)
 
     tools.helpers.run.user(args, ["podman", "rm", "-f", name], check=False)
@@ -726,17 +796,17 @@ def start(args, session):
 
 
 def stop(args):
-    name = _name(_cfg(args))
+    name = _name(_cfg(args), args)
     tools.helpers.run.user(args, ["podman", "stop", "-t", "5", name], check=False)
     tools.helpers.run.user(args, ["podman", "rm", "-f", name], check=False)
 
 
 def freeze(args):
-    tools.helpers.run.user(args, ["podman", "pause", _name(_cfg(args))], check=False)
+    tools.helpers.run.user(args, ["podman", "pause", _name(_cfg(args), args)], check=False)
 
 
 def unfreeze(args):
-    tools.helpers.run.user(args, ["podman", "unpause", _name(_cfg(args))], check=False)
+    tools.helpers.run.user(args, ["podman", "unpause", _name(_cfg(args), args)], check=False)
 
 
 def _exec_cmd(args, command, interactive=False):
@@ -750,7 +820,7 @@ def _exec_cmd(args, command, interactive=False):
     if getattr(args, "uid", None) is not None:
         gid = args.gid if args.gid is not None else args.uid
         cmd += ["--user", "{}:{}".format(args.uid, gid)]
-    cmd.append(_name(_cfg(args)))
+    cmd.append(_name(_cfg(args), args))
     cmd += command
     return cmd
 
@@ -760,7 +830,7 @@ def exec_output(args, command, user=None):
     cmd = ["podman", "exec"]
     if user is not None:
         cmd += ["--user", str(user)]
-    cmd.append(_name(_cfg(args)))
+    cmd.append(_name(_cfg(args), args))
     cmd += command
     result = subprocess.run(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
@@ -769,7 +839,11 @@ def exec_output(args, command, user=None):
 
 def adb_address(args):
     """Host loopback address pasta forwards to the container's adbd."""
-    port = str(_cfg(args)["waydroid"].get("podman_adb_port") or "5555")
+    default_adb = ("5555"
+                   if _instance.is_default(_instance.resolve_name(args))
+                   else "0")
+    raw = _cfg(args)["waydroid"].get("podman_adb_port")
+    port = str(default_adb if (raw is None or raw == "") else raw)
     if not re.match(r"^\d+$", port) or port == "0":
         return None
     return "127.0.0.1:" + port
@@ -813,7 +887,7 @@ def push_apk(args, host_path):
     """
     dst = "/tmp/waydroid-install.apk"
     result = subprocess.run(
-        ["podman", "cp", host_path, "{}:{}".format(_name(_cfg(args)), dst)],
+        ["podman", "cp", host_path, "{}:{}".format(_name(_cfg(args), args), dst)],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if result.returncode != 0:
         raise RuntimeError("podman cp failed: {}".format(result.stdout.strip()))

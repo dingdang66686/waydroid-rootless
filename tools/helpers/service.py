@@ -5,9 +5,11 @@ import logging
 import shutil
 import subprocess
 
+from tools.helpers import instance
+
 
 def restart_user_service(args):
-    """Restart (or start) the per-user waydroid.service.
+    """Restart (or start) the per-user waydroid systemd unit.
 
     Returns True when systemd accepted the restart.  A non-systemd/manual
     setup returns False and the caller should tell the user to start a
@@ -15,9 +17,10 @@ def restart_user_service(args):
     """
     if not shutil.which("systemctl"):
         return False
+    unit = instance.systemd_unit(args)
     try:
         result = subprocess.run(
-            ["systemctl", "--user", "restart", "waydroid.service"],
+            ["systemctl", "--user", "restart", unit],
             capture_output=True, text=True, timeout=60)
     except Exception as e:
         logging.debug("systemctl --user restart failed: %s", e)

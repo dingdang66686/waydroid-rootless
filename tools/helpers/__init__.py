@@ -15,3 +15,4 @@ import tools.helpers.version
 import tools.helpers.logging
 import tools.helpers.service
 import tools.helpers.runtime
+import tools.helpers.instance

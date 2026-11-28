@@ -167,8 +167,9 @@ def _init_image(args, backend):
         logging.info("Tagged %s as %s", remote, image)
 
     backend.setup_host(args)
+    unit = helpers.instance.systemd_unit(args)
     if helpers.service.restart_user_service(args):
-        logging.info("Started waydroid.service")
+        logging.info("Started %s", unit)
     else:
         logging.warning("Image ready; start a session with "
                         "`waydroid session start`")
