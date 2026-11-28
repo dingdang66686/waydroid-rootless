@@ -15,9 +15,6 @@ Host prerequisites (all satisfied by an ordinary user except where noted):
     install its 0..INT_MAX per-UID routing rules.  Without them the backend
     falls back to --userns=keep-id and preinit.sh repairs the routing.
   * podman/crun and pasta.
-  * a C compiler, to build the tiny wd-broker stub on first use.  The binder
-    fd broker (wd-broker.c) is what lets the *host* reach Android's service
-    manager despite binderfs being container-local.
 
 See docs/rfc/rootless-backend.md for the full rationale, and
 waydroid-rootless/run.sh for the commented original.
@@ -27,8 +24,6 @@ import logging
 import os
 import pwd
 import re
-import shutil
-import socket
 import stat
 import subprocess
 import sys
@@ -257,7 +252,7 @@ def _default_gateway():
     return ""
 
 
-def _pasta_network(args, cfg, wrap_dir):
+def _pasta_network(args, cfg):
     r"""Build the --network= value for Podman's mista/pasta backend.
 
     mista handles dynamic IPv4/IPv6/DNS mirroring and auto-detects Android's
@@ -268,7 +263,7 @@ def _pasta_network(args, cfg, wrap_dir):
     extra = cfg["waydroid"].get("podman_pasta_options")
     if extra:
         network += "," + extra
-    return network, ""
+    return network
 
 
 def _host_gateway(args, cfg, derived):
@@ -354,149 +349,67 @@ def _preinit(args):
     return script
 
 
-# --- host <-> container binder bridge ------------------------------------
+# --- host <-> container binder access -------------------------------------
 #
-# The container creates its own binderfs (preinit.sh).  Those nodes live in the
-# container's mount namespace and cannot be reopened from the host by
-# major:minor, so the host reaches Android's servicemanager through a tiny
-# in-container helper (wd-broker.c) that opens the node and passes the fd over
-# a unix socket in a host-owned bind mount.  See docs/rfc/rootless-backend.md.
+# The container creates its own binderfs (preinit.sh) and chmods its nodes
+# 0666.  Because the invoking host user owns the container's user namespace,
+# /proc/<pid>/root/dev/binderfs/<dev> is directly openable from the host
+# without root, helper binaries, or podman exec.
 
-_BINDER_PATHS = {}
-_BINDER_FDS = {}
-
-
-def _binder_dir(args):
-    return os.path.join(args.work, "tmp", "binder")
-
-
-def _broker_binary(args):
-    directory = _binder_dir(args)
-    os.makedirs(directory, exist_ok=True)
-    # Owner-private: the broker socket below is only meant for this user.
-    with suppress(OSError):
-        os.chmod(directory, 0o700)
-    binary = os.path.join(directory, "wd-broker")
-    source = os.path.join(os.path.dirname(os.path.realpath(__file__)),
-                          "wd-broker.c")
-    if (not os.path.exists(binary)
-            or os.path.getmtime(source) > os.path.getmtime(binary)):
-        logging.info("[podman] cc -static -o %s %s", binary, source)
-        tools.helpers.run.user(args, ["cc", "-O2", "-static", "-Wall", "-o",
-                                      binary, source])
-    return binary
-
-
-def _container_running(cfg):
+def _container_pid(cfg):
+    """Return the running container's host PID, or None if not running."""
     result = subprocess.run(
-        ["podman", "container", "inspect", "-f", "{{.State.Status}}",
-         _name(cfg)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True)
-    return result.returncode == 0 and result.stdout.strip() == "running"
-
-
-def _container_id(cfg):
-    result = subprocess.run(
-        ["podman", "container", "inspect", "-f", "{{.Id}}", _name(cfg)],
+        ["podman", "container", "inspect", "-f",
+         "{{.State.Status}} {{.State.Pid}}", _name(cfg)],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    if result.returncode == 0 and result.stdout.strip():
-        return result.stdout.strip()
-    return _name(cfg)
-
-
-def _acquire_binder_fd(args, cfg, dev):
-    """Ask the container to open /dev/binderfs/<dev> and receive the fd."""
-    name = _name(cfg)
-    _broker_binary(args)
-    sock_name = "{}-{}-{}.sock".format(dev, os.getpid(), time.time_ns())
-    sock = os.path.join(_binder_dir(args), sock_name)
-    with suppress(FileNotFoundError):
-        os.unlink(sock)
-
-    # Run the broker as the in-container uid that maps onto the invoking host
-    # user (container 1000 under the derived map, container 0 under keep-id),
-    # so the socket it creates is owner-accessible on the host -- wd-broker
-    # hands out binder fds to whoever connects, and the socket mode is 0600.
-    _, derived = _userns_opts(args, cfg)
-    proc = subprocess.Popen(
-        ["podman", "exec", "-u", "1000" if derived else "0", name,
-         "/run/wd-binder/wd-broker", "/dev/binderfs/" + dev,
-         "/run/wd-binder/" + sock_name])
+    if result.returncode != 0:
+        return None
+    parts = result.stdout.strip().split()
+    if len(parts) != 2 or parts[0] != "running":
+        return None
     try:
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            if os.path.exists(sock):
-                break
-            if proc.poll() is not None:
-                raise RuntimeError(
-                    "binder broker for {} exited with {}".format(
-                        dev, proc.returncode))
-            time.sleep(0.05)
-        else:
-            raise RuntimeError(
-                "binder broker for {} did not create {}".format(dev, sock))
-
-        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            conn.connect(sock)
-            _, fds, _, _ = socket.recv_fds(conn, 1, 1)
-        finally:
-            conn.close()
-    finally:
-        with suppress(Exception):
-            proc.terminate()
-        with suppress(Exception):
-            proc.wait(timeout=5)
-        with suppress(FileNotFoundError):
-            os.unlink(sock)
-
-    if not fds:
-        raise RuntimeError("no binder fd received for {}".format(dev))
-    return fds[0]
+        pid = int(parts[1])
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
 
 
 def binder_device_paths(args):
-    """Return ("fd/N", ...) driver names for gbinder, or None.
+    """Return ("../proc/<pid>/root/dev/binderfs/<dev>", ...) for gbinder,
+    or None when the container is not running (or host binderfs is configured).
 
-    Each process that talks to Android acquires its own fds; they are cached
-    for the lifetime of the process.  "/dev/" + "fd/N" is /dev/fd/N, which the
-    interfaces already pass to gbinder.ServiceManager().
+    Callers prepend "/dev/", turning this into
+    /dev/../proc/<pid>/root/dev/binderfs/<dev>.  No descriptors are held open
+    in-process and no helper binary is needed.
     """
     cfg = _cfg(args)
     if cfg["waydroid"].get("podman_binderfs") == "host":
         return None
-    if not _container_running(cfg):
+    pid = _container_pid(cfg)
+    if not pid:
         return None
 
-    key = _container_id(cfg)
-    cached = _BINDER_PATHS.get(key)
-    if cached and all(
-            os.path.exists("/proc/self/fd/" + p.split("/")[-1])
-            for p in cached):
-        return cached
+    devs = ("binder", "vndbinder", "hwbinder")
+    paths = tuple("../proc/{}/root/dev/binderfs/{}".format(pid, d)
+                  for d in devs)
+    # Briefly wait for preinit.sh to mount and chmod /dev/binderfs/* if
+    # called right after container start.
+    deadline = time.time() + 5
+    while True:
+        if all(os.access("/dev/" + p, os.R_OK | os.W_OK) for p in paths):
+            return paths
+        if time.time() >= deadline or not os.path.isdir("/proc/{}".format(pid)):
+            break
+        time.sleep(0.05)
 
-    # A recreated container has a new binder context; drop the old fds.
-    for old in _BINDER_FDS.pop(key, []):
-        with suppress(OSError):
-            os.close(old)
-    _BINDER_PATHS.pop(key, None)
-
-    fds = []
-    paths = []
-    for dev in ("binder", "vndbinder", "hwbinder"):
-        fd = _acquire_binder_fd(args, cfg, dev)
-        fds.append(fd)
-        paths.append("fd/{}".format(fd))
-
-    _BINDER_FDS[key] = fds          # keep the descriptors open
-    _BINDER_PATHS[key] = tuple(paths)
-    return _BINDER_PATHS[key]
+    raise RuntimeError(
+        "container binderfs nodes not accessible under "
+        "/proc/{}/root/dev/binderfs".format(pid))
 
 
 
 def _stage_host_files(args, cfg, tmp):
-    """Prepare the host files/sockets every run needs.  Returns
-    (binds, path_prefix) where path_prefix is prepended to PATH if needed."""
+    """Prepare the host files every run needs and return their -v bind args."""
     binds = []
 
     # Android's first stage chmod("/proc/cmdline", 0440); bind a plain file.
@@ -540,7 +453,7 @@ def _build_run_cmd(args, session):
         raise RuntimeError("podman_image is required (OCI image)")
 
     userns_opts, derived = _userns_opts(args, cfg)
-    network, path_prefix = _pasta_network(args, cfg, tmp)
+    network = _pasta_network(args, cfg)
     gateway = _host_gateway(args, cfg, derived)
 
     cmd = ["podman", "run", "-d", "--name", name]
@@ -574,11 +487,6 @@ def _build_run_cmd(args, session):
     cmd += ["--tmpfs", "/dev/socket:rw,nosuid,nodev,mode=0755"]
     cmd += _socket_binds(args, cfg, session)
 
-    # Host-owned directory for the binder fd broker's sockets and binary.
-    binder_dir = _binder_dir(args)
-    os.makedirs(binder_dir, exist_ok=True)
-    cmd += ["-v", "{}:/run/wd-binder".format(binder_dir)]
-
     kmsg = os.environ.get("WD_KMSG_LOG")
     if kmsg:
         os.makedirs(os.path.dirname(kmsg), exist_ok=True)
@@ -595,7 +503,7 @@ def _build_run_cmd(args, session):
     cmd += run_root
     cmd += ["/system/bin/bootstrap/linker64", "/system/bin/sh",
             "/preinit.sh"]
-    return cmd, path_prefix
+    return cmd
 
 
 # --- backend interface ----------------------------------------------------
@@ -627,11 +535,11 @@ def waydroid_data_dir(args):
 
 
 def host_binder(args):
-    # The fd broker (binder_device_paths) makes Android's servicemanager
-    # reachable from the host even though binderfs is container-local.  The
-    # legacy "host" mode, which handed the host's binderfs nodes to the
-    # container, cannot work rootless (BINDER_SET_CONTEXT_MGR is EPERM), so it
-    # is not advertised.
+    # Direct /proc/<pid>/root/dev/binderfs/* access (binder_device_paths) makes
+    # Android's servicemanager reachable from the host even though binderfs is
+    # container-local.  The legacy "host" mode, which handed the host's
+    # binderfs nodes to the container, cannot work rootless
+    # (BINDER_SET_CONTEXT_MGR is EPERM), so it is not advertised.
     return _cfg(args)["waydroid"].get("podman_binderfs") != "host"
 
 
@@ -719,24 +627,48 @@ def teardown_session(args):
     return
 
 
+def _image_id(image):
+    result = subprocess.run(
+        ["podman", "image", "inspect", "-f", "{{.Id}}", image],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
 def _image_build_prop(args, cfg):
-    """Read /system/build.prop out of an image without booting it."""
+    """Read /system/build.prop out of an image without booting it.
+
+    Cached in $WORK/tmp/build.prop keyed by image ID so repeated session
+    starts avoid creating and deleting a throwaway container.
+    """
     image = _image(args, cfg)
     if not image:
         return None
+    dst = os.path.join(_work_tmp(args), "build.prop")
+    id_path = dst + ".id"
+    image_id = _image_id(image)
+    if image_id and os.path.isfile(dst):
+        with suppress(OSError):
+            with open(id_path) as f:
+                if f.read().strip() == image_id:
+                    return dst
     result = subprocess.run(["podman", "create", image],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             text=True)
     if result.returncode != 0 or not result.stdout.strip():
         return None
     cid = result.stdout.strip()
-    dst = os.path.join(_work_tmp(args), "build.prop")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     try:
         cp = subprocess.run(["podman", "cp", cid + ":/system/build.prop", dst],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
-        return dst if cp.returncode == 0 and os.path.isfile(dst) else None
+        if cp.returncode == 0 and os.path.isfile(dst):
+            if image_id:
+                with suppress(OSError):
+                    with open(id_path, "w") as f:
+                        f.write(image_id + "\n")
+            return dst
+        return None
     finally:
         subprocess.run(["podman", "rm", "-f", cid],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -777,14 +709,10 @@ def start(args, session):
     # too.  The check is cheap when the stamp matches.
     args.podman_overlay_image = _overlay.ensure(args, cfg)
     name = _name(cfg)
-    cmd, path_prefix = _build_run_cmd(args, session)
+    cmd = _build_run_cmd(args, session)
 
     tools.helpers.run.user(args, ["podman", "rm", "-f", name], check=False)
-
-    env = {}
-    if path_prefix:
-        env["PATH"] = path_prefix + ":" + os.environ.get("PATH", "")
-    tools.helpers.run.user(args, cmd, env=env)
+    tools.helpers.run.user(args, cmd)
 
     timeout = 10
     while status(args) != "RUNNING" and timeout > 0:

@@ -39,7 +39,7 @@ import stat
 import subprocess
 from datetime import datetime, timezone
 
-SCHEMA = 2
+SCHEMA = 3
 DEFAULT_IMAGE_PREFIX = "localhost/waydroid-overlay"
 
 # The base reference is written into a Containerfile (FROM) and both
@@ -124,12 +124,6 @@ def _active(path):
     return False
 
 
-def _hash_file(h, path):
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-
-
 def _hash_tree(h, root):
     def walk(directory, rel):
         try:
@@ -152,10 +146,14 @@ def _hash_tree(h, root):
                 h.update(b"D\0")
                 walk(entry.path, entry_rel)
             elif entry.is_file(follow_symlinks=False):
+                # Hash POSIX metadata instead of reading full file contents on
+                # every start; st_ctime_ns cannot be forged from userspace, so
+                # it catches in-place / same-size / preserved-mtime edits.
                 h.update(b"F\0")
-                h.update(str(st.st_size).encode())
+                h.update("{}:{}:{}:{}".format(
+                    st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+                ).encode())
                 h.update(b"\0")
-                _hash_file(h, entry.path)
             else:
                 h.update(b"X\0")
     walk(root, "")
@@ -165,7 +163,7 @@ def _fingerprint(path):
     if not _active(path):
         return None
     h = hashlib.sha256()
-    h.update(b"podman-overlay-layer-v2\0")
+    h.update(b"podman-overlay-layer-v3\0")
     _hash_tree(h, path)
     return h.hexdigest()
 

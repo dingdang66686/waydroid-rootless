@@ -74,8 +74,8 @@ defaults = {
     #                      container's adbd (default 5555; "0" disables).
     #                      `waydroid adb connect` then uses 127.0.0.1:<port>.
     #   podman_binderfs  - "container" (binderfs created inside the container
-    #                      by preinit.sh; the host reaches Android's service
-    #                      manager through the wd-broker fd pass, so the
+    #                      by preinit.sh; the host opens the container's nodes
+    #                      directly via /proc/<pid>/root/dev/binderfs/*, so the
     #                      gbinder session services work without root) or
     #                      "host" (legacy: share the host's /dev/binderfs
     #                      nodes; rootless cannot claim the context manager)

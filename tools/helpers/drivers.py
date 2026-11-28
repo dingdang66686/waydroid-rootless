@@ -167,11 +167,10 @@ def setupBinderNodes(args):
             raise OSError('Binder node "hwbinder" for waydroid not found')
 
 def loadBinderNodes(args):
-    # A backend may expose Android's binder nodes through a per-process fd
-    # broker instead of the host's /dev (the rootless podman backend does this:
-    # binderfs is container-local and cannot be reopened from the host).  It
-    # returns gbinder driver names such as "fd/7", which the interfaces turn
-    # into /dev/fd/7.
+    # A backend may expose container-local binderfs nodes directly to the host
+    # (the rootless podman backend returns "../proc/<pid>/root/dev/binderfs/*"
+    # paths, which callers prepend "/dev/" to before passing to
+    # gbinder.ServiceManager()).
     try:
         from tools.helpers import runtime
         backend = runtime.get(args)
